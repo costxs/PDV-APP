@@ -47,8 +47,8 @@ export default function App() {
         const savedSession = await AsyncStorage.getItem(SESSION_KEY);
         if (savedSession) {
           const parsed = JSON.parse(savedSession);
-          if (parsed && parsed.userData) {
-            setSessionToken(parsed.token || null);
+          if (parsed?.userData && parsed.token) { // sessões antigas não têm token
+            setSessionToken(parsed.token);
             setUserData(parsed.userData);
             setIsLoggedIn(true);
           }
