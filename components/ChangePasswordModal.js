@@ -15,7 +15,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
-export const ChangePasswordModal = ({ isVisible, onClose, onSave, userData, API_URL }) => {
+export const ChangePasswordModal = ({ isVisible, onClose, onSave }) => {
     const [currentPassword, setCurrentPassword] = useState('');
     const [newPassword, setNewPassword] = useState('');
     const [confirmPassword, setConfirmPassword] = useState('');
@@ -50,8 +50,8 @@ export const ChangePasswordModal = ({ isVisible, onClose, onSave, userData, API_
             return;
         }
 
-        if (newPassword.length < 4) {
-            Alert.alert('Atenção', 'A nova senha deve ter no mínimo 4 caracteres.');
+        if (newPassword.length < 8 || newPassword.length > 72) {
+            Alert.alert('Atenção', 'A nova senha deve ter entre 8 e 72 caracteres.');
             return;
         }
 
@@ -60,12 +60,7 @@ export const ChangePasswordModal = ({ isVisible, onClose, onSave, userData, API_
             return;
         }
 
-        // Se o objeto userData tiver senha registrada localmente, valida a senha atual
-        if (userData && userData.password && userData.password !== currentPassword) {
-            Alert.alert('Erro', 'A senha atual está incorreta.');
-            return;
-        }
-
+        // A senha atual é conferida pelo servidor.
         setIsLoading(true);
 
         try {
@@ -137,7 +132,7 @@ export const ChangePasswordModal = ({ isVisible, onClose, onSave, userData, API_
                                 <Ionicons name="key-outline" size={18} color="#7b7487" style={styles.inputIcon} />
                                 <TextInput
                                     style={styles.input}
-                                    placeholder="Mínimo 4 caracteres"
+                                    placeholder="Mínimo 8 caracteres"
                                     placeholderTextColor="#7b7487"
                                     secureTextEntry={!showNewPassword}
                                     value={newPassword}

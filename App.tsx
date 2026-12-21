@@ -1,13 +1,14 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useEffect, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { ActivityIndicator, Alert, FlatList, Image, Platform, ScrollView, StatusBar, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Alert, AppState, FlatList, Image, Platform, ScrollView, StatusBar, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { CloseTableModal } from './components/CloseTableModal';
 import { ProductSelectorModal } from './components/ProductSelectorModal';
 import { QuantityModal } from './components/QuantityModal';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
-import { supabase } from './supabase';
-const API_URL = "https://savora-6m9q.onrender.com";
+import { api, errorMessage, setSessionToken, setUnauthorizedHandler, subscribeEvents } from './api';
+
+const SESSION_KEY = '@savora_session';
 
 export default function App() {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
@@ -43,10 +44,11 @@ export default function App() {
   useEffect(() => {
     const restoreSavedSession = async () => {
       try {
-        const savedSession = await AsyncStorage.getItem('@savora_session');
+        const savedSession = await AsyncStorage.getItem(SESSION_KEY);
         if (savedSession) {
           const parsed = JSON.parse(savedSession);
           if (parsed && parsed.userData) {
+            setSessionToken(parsed.token || null);
             setUserData(parsed.userData);
             setIsLoggedIn(true);
           }
@@ -58,6 +60,19 @@ export default function App() {
       }
     };
     restoreSavedSession();
+  }, []);
+
+  // Token expirado ou usuário removido: volta para o login.
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setSessionToken(null);
+      AsyncStorage.removeItem(SESSION_KEY).catch(() => {});
+      setSelectedTable(null);
+      setUserData(null);
+      setIsLoggedIn(false);
+      Alert.alert('Sessão encerrada', 'Faça login novamente.');
+    });
+    return () => setUnauthorizedHandler(null);
   }, []);
 
   const getElapsedTime = (order) => {
@@ -89,13 +104,31 @@ export default function App() {
     fetchOrders();
     fetchProducts();
 
-    // Poll simple to mimic real-time & tick timer
-    const interval = setInterval(() => {
-      fetchOrders();
-      setNowTick(Date.now());
-    }, 5000);
+    // Vários eventos seguidos (ex.: pedido + impressão) viram uma só consulta.
+    let pending: ReturnType<typeof setTimeout> | null = null;
+    const refresh = () => {
+      if (pending) return;
+      pending = setTimeout(() => { pending = null; fetchOrders(); }, 250);
+    };
+    const stopEvents = subscribeEvents((event) => {
+      if (event.type === 'order' || event.type === 'print') refresh();
+    });
 
-    return () => clearInterval(interval);
+    // Rede de segurança caso o canal caia sem aviso (ex.: celular trocou de rede).
+    const fallback = setInterval(fetchOrders, 30000);
+    // Só atualiza o relógio das mesas; não acessa a rede.
+    const tick = setInterval(() => setNowTick(Date.now()), 5000);
+    const appState = AppState.addEventListener('change', (state) => {
+      if (state === 'active') fetchOrders();
+    });
+
+    return () => {
+      stopEvents();
+      clearInterval(fallback);
+      clearInterval(tick);
+      appState.remove();
+      if (pending) clearTimeout(pending);
+    };
   }, [userData]);
 
   const saveClosedTip = async (tipValue) => {
@@ -127,27 +160,9 @@ export default function App() {
         }
       } catch (_) {}
 
-      // 1. Tenta buscar pedidos abertos do backend
+      // 1. Pedidos abertos já carregados (atualizados pelos eventos do servidor)
       let openTips = 0;
-      try {
-        const res = await fetch(`${API_URL}/orders/open?rid=${userData.restaurantId}&t=${Date.now()}`);
-        if (res.ok) {
-          const orders = await res.json();
-          if (Array.isArray(orders)) {
-            const waiterOrders = orders.filter(o => String(o.waiterId || o.waiter_id) === wId);
-            openTips = waiterOrders.reduce((acc, o) => {
-              const tipVal = parseFloat(o.tip || 0);
-              if (tipVal > 0) return acc + tipVal;
-              return acc + (parseFloat(o.total || 0) * 0.10);
-            }, 0);
-          }
-        }
-      } catch (e) {
-        console.error('Erro ao buscar pedidos abertos para comissões:', e);
-      }
-
-      // 2. Fallback com ordens em memória no estado activeOrders se a resposta da rede for vazia
-      if (openTips === 0 && activeOrders && activeOrders.length > 0) {
+      if (activeOrders && activeOrders.length > 0) {
         const waiterOrders = activeOrders.filter(o => String(o.waiterId || o.waiter_id) === wId);
         openTips = waiterOrders.reduce((acc, o) => {
           const tipVal = parseFloat(o.tip || 0);
@@ -158,9 +173,6 @@ export default function App() {
 
       calculatedTips += openTips;
 
-      // 3. (Removido) Chamada direta ao Supabase foi removida para evitar o erro 400
-      // Todo o cálculo de comissão agora depende da API Node (backend.sirotheau.com.br)
-
       setWaiterTipsTotal(calculatedTips);
     } catch (err) {
       console.error('Erro ao buscar comissões do garçom:', err);
@@ -169,30 +181,18 @@ export default function App() {
 
   const handleChangePassword = async ({ currentPassword, newPassword }) => {
     try {
-      // 1. Tenta enviar para a API backend se houver endpoint
-      try {
-        await fetch(`${API_URL}/users/change-password`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            userId: userData?.id,
-            username: userData?.username,
-            currentPassword,
-            newPassword,
-            restaurantId: userData?.restaurantId
-          })
-        }).catch(() => null);
-      } catch (_) {}
-
-      // 2. Atualiza sessão do usuário localmente
-      const updatedUser = { ...userData, password: newPassword };
-      setUserData(updatedUser);
-      await AsyncStorage.setItem('@savora_session', JSON.stringify({ userData: updatedUser }));
-
+      const res = await api('/users/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword, newPassword })
+      });
+      if (!res.ok) {
+        Alert.alert('Erro', await errorMessage(res, 'Não foi possível alterar a senha.'));
+        return false;
+      }
       return true;
     } catch (err) {
       console.error('Erro ao salvar nova senha:', err);
-      Alert.alert('Erro', 'Não foi possível alterar a senha.');
+      Alert.alert('Erro', 'Falha na conexão com o servidor.');
       return false;
     }
   };
@@ -213,11 +213,8 @@ export default function App() {
   const fetchOrders = async () => {
     if (!userData?.restaurantId) return;
     try {
-      const res = await fetch(`${API_URL}/orders/open?rid=${userData.restaurantId}&t=${Date.now()}`, {
-        headers: {
-          'Cache-Control': 'no-cache',
-          'Pragma': 'no-cache'
-        }
+      const res = await api(`/orders/open?t=${Date.now()}`, {
+        headers: { 'Cache-Control': 'no-cache' }
       });
       if (res.ok) {
         const data = await res.json();
@@ -229,7 +226,7 @@ export default function App() {
   const fetchProducts = async () => {
     if (!userData?.restaurantId) return;
     try {
-      const res = await fetch(`${API_URL}/products?rid=${userData.restaurantId}`);
+      const res = await api('/products');
       if (res.ok) {
         const data = await res.json();
         setProducts(data || []);
@@ -269,8 +266,6 @@ export default function App() {
 
     try {
       const firstOrderCreatedAt = activeOrder ? (activeOrder.created_at || activeOrder.createdAt) : new Date().toISOString();
-      const currentWaitTimeMs = activeOrder ? Math.max(0, Date.now() - new Date(firstOrderCreatedAt).getTime()) : 0;
-      const currentWaitMinutes = Math.floor(currentWaitTimeMs / 60000);
       const totalItem = (parseFloat(selectedProductToAdd.price) || 0) * (quantity || 1);
 
       // Atualização otimista completa na raiz (activeOrders)
@@ -297,72 +292,37 @@ export default function App() {
         }
       });
 
-      const res = await fetch(`${API_URL}/orders`, {
+      const res = await api(`/orders`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          orderId: activeOrder ? activeOrder.id : undefined,
+          orderId: activeOrder && typeof activeOrder.id === 'number' ? activeOrder.id : undefined,
           tableNum: selectedTable.number,
-          total: totalItem,
           clientName: userData.name || userData.username || `Mesa ${selectedTable.number}`,
-          waiterId: String(userData.id),
-          restaurantId: userData.restaurantId,
-          createdAt: firstOrderCreatedAt,
-          created_at: firstOrderCreatedAt,
-          elapsedMinutes: currentWaitMinutes,
-          items: [{ 
-            id: selectedProductToAdd.id, 
-            productId: selectedProductToAdd.id,
-            quantity: quantity, 
-            price: selectedProductToAdd.price,
-            observation: observation || ''
+          items: [{
+            id: selectedProductToAdd.id,
+            quantity: quantity,
+            observation: (observation || '').slice(0, 140)
           }]
         })
       });
 
       if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(`Erro do servidor: ${errText}`);
+        throw new Error(await errorMessage(res, 'Falha ao adicionar item'));
       }
-
-      // Tenta obter o ID do pedido caso ele tenha acabado de ser criado
-      let createdOrderId = activeOrder ? activeOrder.id : null;
-      try {
-        const responseData = await res.json();
-        if (responseData && responseData.id) {
-          createdOrderId = responseData.id;
-        } else if (responseData && responseData.orderId) {
-          createdOrderId = responseData.orderId;
-        }
-      } catch (e) {
-        console.error('Erro ao extrair orderId', e);
-      }
-
-      // NOVO: Atualiza o status da cozinha de volta para PENDING.
-      // Sem isso, pedidos que já foram "DELIVERED" param de aparecer no monitor da cozinha ao adicionar itens!
-      if (createdOrderId) {
-        await fetch(`${API_URL}/kitchen/orders/${createdOrderId}/status`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ status: 'PENDING' })
-        }).catch(err => console.error('Erro ao voltar status para PENDING:', err));
-      }
-
-      // O backend (/orders) já cria automaticamente um PrintRequest, não precisamos chamar /print-requests aqui.
+      // O backend já volta a cozinha para PENDING e cria a comanda de impressão.
 
       setIsQuantityModalVisible(false);
       setSearchTerm('');
       setFilteredProducts([]);
-      
-      // Atrasa a busca real para dar tempo do backend salvar no Supabase
-      setTimeout(() => {
-        fetchOrders();
-      }, 1500);
+      // A resposta só chega depois de gravado: dá para buscar já.
+      fetchOrders();
 
       Alert.alert('Sucesso', 'Item adicionado');
     } catch (err) {
       console.error(err);
-      Alert.alert('Erro', 'Falha ao adicionar item');
+      fetchOrders(); // desfaz a atualização otimista
+      Alert.alert('Erro', err instanceof Error ? err.message : 'Falha ao adicionar item');
     }
   };
 
@@ -370,7 +330,7 @@ export default function App() {
     if (!activeOrder) return;
     try {
       // 1. Efetiva o fechamento no Banco de Dados via Backend
-      const resClose = await fetch(`${API_URL}/orders/close`, {
+      const resClose = await api(`/orders/close`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -379,7 +339,6 @@ export default function App() {
           paidPix: paymentData.paidPix,
           paidCard: paymentData.paidCard,
           tip: paymentData.tip,
-          restaurantId: userData.restaurantId,
           change: 0 // O App mobile geralmente não lida com troco complexo aqui
         })
       });
@@ -414,15 +373,18 @@ export default function App() {
   const handleRequestBill = async () => {
     if (!activeOrder) return;
     try {
-      await fetch(`${API_URL}/print-requests`, {
+      const res = await api('/print-requests', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           tableNum: selectedTable.number,
           orderId: activeOrder.id,
           type: 'bill'
         })
       });
+      if (!res.ok) {
+        Alert.alert('Erro', await errorMessage(res, 'Não foi possível pedir a conta.'));
+        return;
+      }
 
       setIsCloseModalVisible(true);
       fetchOrders();
@@ -435,7 +397,7 @@ export default function App() {
   const handlePartialPayment = async (paymentData) => {
     if (!activeOrder) return false;
     try {
-      const res = await fetch(`${API_URL}/orders/pay`, {
+      const res = await api(`/orders/pay`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -443,8 +405,7 @@ export default function App() {
           paidCash: paymentData.paidCash,
           paidPix: paymentData.paidPix,
           paidCard: paymentData.paidCard,
-          tip: paymentData.tip,
-          restaurantId: userData.restaurantId
+          tip: paymentData.tip
         })
       });
 
@@ -482,7 +443,7 @@ export default function App() {
 
   const performDeletion = async (itemId) => {
     try {
-      const res = await fetch(`${API_URL}/orders/items/${itemId}`, {
+      const res = await api(`/orders/items/${itemId}`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' }
       });
@@ -540,7 +501,7 @@ export default function App() {
           style: 'destructive',
           onPress: async () => {
             try {
-              const res = await fetch(`${API_URL}/orders/${activeOrder.id}`, {
+              const res = await api(`/orders/${activeOrder.id}`, {
                 method: 'DELETE'
               });
               if (!res.ok) {
@@ -567,7 +528,7 @@ export default function App() {
 
   const handleReprintKitchen = async (orderId, tableNum) => {
     try {
-      const res = await fetch(`${API_URL}/print-requests`, {
+      const res = await api(`/print-requests`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -704,8 +665,7 @@ export default function App() {
     }
 
     try {
-      // Fazendo a verificação pelo Backend Node local mantendo o Supabase trancado!
-      const res = await fetch(`${API_URL}/login`, {
+      const res = await api(`/login`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -731,12 +691,13 @@ export default function App() {
 
       const data = await res.json();
       const userToSave = data.user || data;
+      setSessionToken(data.token || null);
       setUserData(userToSave);
       setIsLoggedIn(true);
-      
+
       // Salva sessão localmente para não deslogar no F5 ou ao recarregar a aba
       try {
-        await AsyncStorage.setItem('@savora_session', JSON.stringify({ userData: userToSave }));
+        await AsyncStorage.setItem(SESSION_KEY, JSON.stringify({ userData: userToSave, token: data.token || null }));
       } catch (e) {
         console.error('Erro ao salvar sessão local:', e);
       }
@@ -745,13 +706,14 @@ export default function App() {
 
     } catch (error) {
       console.error(error);
-      Alert.alert('Erro', 'Não foi possível conectar ao Supabase.');
+      Alert.alert('Erro', 'Não foi possível conectar ao servidor. Verifique a internet e tente de novo.');
     }
   };
 
   const handleLogout = async () => {
+    setSessionToken(null);
     try {
-      await AsyncStorage.removeItem('@savora_session');
+      await AsyncStorage.removeItem(SESSION_KEY);
     } catch (err) {
       console.error('Erro ao remover sessão:', err);
     }
@@ -1183,8 +1145,6 @@ export default function App() {
         isVisible={isChangePasswordModalVisible}
         onClose={() => setIsChangePasswordModalVisible(false)}
         onSave={handleChangePassword}
-        userData={userData}
-        API_URL={API_URL}
       />
     </View>
   );
