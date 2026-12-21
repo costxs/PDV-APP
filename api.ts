@@ -1,7 +1,7 @@
 // Comunicação com o backend do Savora (FastAPI no Render).
 // Todas as chamadas levam o token do login; o tempo real chega por SSE em /events.
 
-export const API_URL = (process.env.EXPO_PUBLIC_API_URL || 'https://savora-6m9q.onrender.com').replace(/\/+$/, '');
+export const API_URL = (process.env.EXPO_PUBLIC_API_URL || 'https://savora-back.onrender.com').replace(/\/+$/, '');
 
 let token: string | null = null;
 let onUnauthorized: (() => void) | null = null;
