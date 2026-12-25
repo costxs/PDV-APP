@@ -14,24 +14,43 @@ import {
 } from 'react-native';
 import { MaterialCommunityIcons, Ionicons, Feather } from '@expo/vector-icons';
 
-export const QuantityModal = ({ isVisible, product, onConfirm, onCancel, theme }) => {
+export const MAX_OBSERVATION = 140;
+const QUICK_NOTES = ['Sem cebola', 'Sem gelo', 'Bem passado', 'Ao ponto', 'Sem sal', 'Para viagem'];
+
+// No navegador, um toque fora do campo que fecha o teclado também tira o foco
+// do próprio campo de observação, e não dá para digitar. Só usa no celular.
+const DismissKeyboard = ({ children }) =>
+    Platform.OS === 'web' ? children : (
+        <TouchableWithoutFeedback onPress={Keyboard.dismiss} accessible={false}>{children}</TouchableWithoutFeedback>
+    );
+
+export const QuantityModal = ({
+    isVisible, product, onConfirm, onCancel, theme = undefined,
+    initialQuantity = 1, initialObservation = '', confirmLabel = 'ADICIONAR AO PEDIDO'
+}) => {
     const [quantity, setQuantity] = useState(1);
     const [observation, setObservation] = useState('');
 
     // Reset state when modal opens
     useEffect(() => {
         if (isVisible) {
-            setQuantity(1);
-            setObservation('');
+            setQuantity(initialQuantity || 1);
+            setObservation(initialObservation || '');
         }
     }, [isVisible, product]);
 
+    const toggleNote = (note) => {
+        const parts = observation.split(',').map(p => p.trim()).filter(Boolean);
+        const next = parts.includes(note) ? parts.filter(p => p !== note) : [...parts, note];
+        setObservation(next.join(', ').slice(0, MAX_OBSERVATION));
+    };
+
     if (!isVisible || !product) return null;
 
-    const handleIncrement = () => setQuantity(prev => prev + 1);
+    const handleIncrement = () => setQuantity(prev => Math.min(999, prev + 1));
     const handleDecrement = () => setQuantity(prev => (prev > 1 ? prev - 1 : 1));
 
-    const total = (product.price * quantity).toFixed(2);
+    const total = ((parseFloat(product.price) || 0) * quantity).toFixed(2).replace(".", ",");
 
     const defaultTheme = {
         primary: '#5A18E6',
@@ -49,7 +68,7 @@ export const QuantityModal = ({ isVisible, product, onConfirm, onCancel, theme }
             animationType="fade"
             onRequestClose={onCancel}
         >
-            <TouchableWithoutFeedback onPress={Keyboard.dismiss}>
+            <DismissKeyboard>
                 <View style={styles.overlay}>
                     <KeyboardAvoidingView
                         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
@@ -91,16 +110,29 @@ export const QuantityModal = ({ isVisible, product, onConfirm, onCancel, theme }
 
                             {/* Observação */}
                             <View style={styles.observationContainer}>
-                                <Text style={styles.label}>Observação (Opcional)</Text>
+                                <Text style={styles.label}>Observação (opcional)</Text>
+                                <View style={styles.chips}>
+                                    {QUICK_NOTES.map(note => {
+                                        const active = observation.split(',').map(p => p.trim()).includes(note);
+                                        return (
+                                            <TouchableOpacity key={note} onPress={() => toggleNote(note)}
+                                                style={[styles.chip, active && { backgroundColor: currentTheme.primary, borderColor: currentTheme.primary }]}>
+                                                <Text style={[styles.chipText, active && { color: '#fff' }]}>{note}</Text>
+                                            </TouchableOpacity>
+                                        );
+                                    })}
+                                </View>
                                 <TextInput
                                     value={observation}
                                     onChangeText={setObservation}
                                     placeholder="Ex: Sem cebola, ponto da carne..."
                                     placeholderTextColor="#999"
                                     multiline={true}
-                                    numberOfLines={4}
+                                    numberOfLines={3}
+                                    maxLength={MAX_OBSERVATION}
                                     style={styles.textArea}
                                 />
+                                <Text style={styles.counter}>{observation.length}/{MAX_OBSERVATION}</Text>
                             </View>
 
                             {/* Total e Confirmar */}
@@ -111,17 +143,17 @@ export const QuantityModal = ({ isVisible, product, onConfirm, onCancel, theme }
                                 </View>
 
                                 <TouchableOpacity
-                                    onPress={() => onConfirm(quantity, observation)}
+                                    onPress={() => onConfirm(quantity, observation.trim())}
                                     style={[styles.confirmButton, { backgroundColor: currentTheme.primary || '#FF9800' }]}
                                 >
                                     <Feather name="check" size={20} color="white" />
-                                    <Text style={styles.confirmButtonText}>ADICIONAR AO PEDIDO</Text>
+                                    <Text style={styles.confirmButtonText}>{confirmLabel}</Text>
                                 </TouchableOpacity>
                             </View>
                         </View>
                     </KeyboardAvoidingView>
                 </View>
-            </TouchableWithoutFeedback>
+            </DismissKeyboard>
         </Modal>
     );
 };
@@ -202,6 +234,30 @@ const styles = StyleSheet.create({
         fontSize: 14,
         color: '#212121',
         backgroundColor: '#fff',
+    },
+    chips: {
+        flexDirection: 'row',
+        flexWrap: 'wrap',
+        gap: 8,
+        marginBottom: 10,
+    },
+    chip: {
+        paddingVertical: 6,
+        paddingHorizontal: 12,
+        borderRadius: 16,
+        borderWidth: 1,
+        borderColor: '#DDD',
+        backgroundColor: '#F5F5F5',
+    },
+    chipText: {
+        fontSize: 13,
+        color: '#444',
+    },
+    counter: {
+        fontSize: 11,
+        color: '#999',
+        textAlign: 'right',
+        marginTop: 4,
     },
     footer: {
         marginTop: 10,

@@ -13,39 +13,37 @@ import {
 
 
 
-export const ProductSelectorModal = ({ isVisible, onClose, onSelectProduct, products = [] }) => {
+// cartCounts: { [productId]: quantidade no carrinho }. resetKey: muda ao trocar de mesa.
+export const ProductSelectorModal = ({
+    isVisible, onClose, onSelectProduct, onQuickAdd, onReviewCart,
+    products = [], cartCounts = {}, cartTotal = 0, resetKey
+}) => {
     const [categories, setCategories] = useState([]);
     const [selectedCategory, setSelectedCategory] = useState(null);
     const [filteredProducts, setFilteredProducts] = useState([]);
     const [searchTerm, setSearchTerm] = useState('');
 
     useEffect(() => {
-        if (isVisible) {
-            // Extrai categorias unicas baseadas nos produtos recebidos
-            const catsMap = new Map();
-            products.forEach(p => {
-                if (p.categoryId && p.category) {
-                    catsMap.set(p.categoryId, p.category.name);
-                }
-            });
+        // Extrai categorias unicas baseadas nos produtos recebidos
+        const catsMap = new Map();
+        products.forEach(p => {
+            if (p.categoryId && p.category) {
+                catsMap.set(p.categoryId, p.category.name);
+            }
+        });
+        setCategories(Array.from(catsMap, ([id, name]) => ({ id, name })));
+    }, [products]);
 
-            const uniqueCats = Array.from(catsMap, ([id, name]) => ({ id, name }));
-            setCategories(uniqueCats);
-            setSearchTerm('');
-            setSelectedCategory(null);
-        }
-    }, [isVisible, products]);
+    useEffect(() => {
+        setSearchTerm('');
+        setSelectedCategory(null);
+    }, [resetKey]);
 
     useEffect(() => {
         filterProducts();
     }, [searchTerm, selectedCategory, products]);
 
     const filterProducts = () => {
-        if (!selectedCategory && !searchTerm) {
-            setFilteredProducts([]);
-            return;
-        }
-
         let filtered = products;
 
         if (selectedCategory) {
@@ -64,21 +62,33 @@ export const ProductSelectorModal = ({ isVisible, onClose, onSelectProduct, prod
     const renderCategoryItem = ({ item }) => (
         <TouchableOpacity
             style={[styles.categoryBtn, selectedCategory === item.id && styles.categoryBtnActive]}
-            onPress={() => setSelectedCategory(item.id)}
+            onPress={() => setSelectedCategory(selectedCategory === item.id ? null : item.id)}
         >
             <Text style={[styles.categoryText, selectedCategory === item.id && styles.categoryTextActive]}>{item.name}</Text>
         </TouchableOpacity>
     );
 
-    const renderProductItem = ({ item }) => (
-        <TouchableOpacity style={styles.productCard} onPress={() => onSelectProduct(item)}>
-            <View style={{ flex: 1 }}>
-                <Text style={styles.productName}>{item.name}</Text>
-                <Text style={styles.productPrice}>R$ {parseFloat(item.price).toFixed(2)}</Text>
+    const cartItems = Object.values(cartCounts).reduce((n, q) => n + q, 0);
+
+    // Toque no produto: escolhe quantidade e observação. Botão +: soma 1 direto.
+    const renderProductItem = ({ item }) => {
+        const inCart = cartCounts[item.id] || 0;
+        return (
+            // Dois botões lado a lado (um dentro do outro faz o toque cair no errado no navegador).
+            <View style={[styles.productCard, inCart > 0 && styles.productCardSelected]}>
+                <TouchableOpacity style={styles.productInfo} onPress={() => onSelectProduct(item)} accessibilityLabel={`Escolher quantidade e observação: ${item.name}`}>
+                    <View style={{ flex: 1 }}>
+                        <Text style={styles.productName}>{item.name}</Text>
+                        <Text style={styles.productPrice}>R$ {parseFloat(item.price).toFixed(2).replace('.', ',')}</Text>
+                    </View>
+                    {inCart > 0 && <View style={styles.badge}><Text style={styles.badgeText}>{inCart}</Text></View>}
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.quickAdd} onPress={() => onQuickAdd ? onQuickAdd(item) : onSelectProduct(item)} accessibilityLabel={`Adicionar 1 ${item.name}`}>
+                    <Ionicons name="add-circle" size={36} color="#5A18E6" />
+                </TouchableOpacity>
             </View>
-            <Ionicons name="add-circle" size={30} color="#5A18E6" />
-        </TouchableOpacity>
-    );
+        );
+    };
 
     return (
         <Modal visible={isVisible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
@@ -97,12 +107,21 @@ export const ProductSelectorModal = ({ isVisible, onClose, onSelectProduct, prod
                     <FlatList data={categories} renderItem={renderCategoryItem} horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 15, gap: 10 }} />
                 </View>
 
-                {!selectedCategory && !searchTerm ? (
-                    <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
-                        <Text style={{ color: '#888', fontSize: 16 }}>Selecione uma categoria acima</Text>
-                    </View>
-                ) : (
-                    <FlatList data={filteredProducts} renderItem={renderProductItem} keyExtractor={item => item.id} contentContainerStyle={{ padding: 15 }} />
+                <FlatList
+                    data={filteredProducts}
+                    renderItem={renderProductItem}
+                    keyExtractor={item => String(item.id)}
+                    contentContainerStyle={{ padding: 15, paddingBottom: 100 }}
+                    keyboardShouldPersistTaps="handled"
+                    ListEmptyComponent={<Text style={styles.empty}>Nenhum produto encontrado</Text>}
+                />
+
+                {cartItems > 0 && (
+                    <TouchableOpacity style={styles.cartBar} onPress={onReviewCart || onClose} activeOpacity={0.85}>
+                        <View style={styles.cartBarCount}><Text style={styles.cartBarCountText}>{cartItems}</Text></View>
+                        <Text style={styles.cartBarText}>REVISAR E LANÇAR</Text>
+                        <Text style={styles.cartBarTotal}>R$ {cartTotal.toFixed(2).replace('.', ',')}</Text>
+                    </TouchableOpacity>
                 )}
             </View>
         </Modal>
@@ -119,7 +138,18 @@ const styles = StyleSheet.create({
     categoryBtnActive: { backgroundColor: '#5A18E6', borderColor: '#5A18E6' },
     categoryText: { fontWeight: '600', color: '#666' },
     categoryTextActive: { color: '#FFF' },
-    productCard: { backgroundColor: '#FFF', padding: 15, borderRadius: 12, marginBottom: 10, flexDirection: 'row', alignItems: 'center', elevation: 2 },
+    productCard: { backgroundColor: '#FFF', borderRadius: 12, marginBottom: 10, flexDirection: 'row', alignItems: 'center', elevation: 2 },
+    productInfo: { flex: 1, flexDirection: 'row', alignItems: 'center', padding: 15 },
+    quickAdd: { paddingVertical: 12, paddingHorizontal: 14, borderLeftWidth: 1, borderLeftColor: '#EEE' },
     productName: { fontSize: 16, fontWeight: 'bold' },
-    productPrice: { color: '#5A18E6', fontWeight: 'bold', marginTop: 4 }
+    productPrice: { color: '#5A18E6', fontWeight: 'bold', marginTop: 4 },
+    productCardSelected: { borderWidth: 2, borderColor: '#5A18E6' },
+    badge: { minWidth: 26, height: 26, borderRadius: 13, backgroundColor: '#5A18E6', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6, marginRight: 10 },
+    badgeText: { color: '#FFF', fontWeight: 'bold' },
+    empty: { textAlign: 'center', color: '#888', marginTop: 40, fontSize: 16 },
+    cartBar: { position: 'absolute', left: 15, right: 15, bottom: 20, backgroundColor: '#5A18E6', borderRadius: 14, paddingVertical: 16, paddingHorizontal: 18, flexDirection: 'row', alignItems: 'center', elevation: 6, shadowColor: '#000', shadowOpacity: 0.25, shadowRadius: 10, shadowOffset: { width: 0, height: 4 } },
+    cartBarCount: { backgroundColor: '#FFF', borderRadius: 12, minWidth: 24, height: 24, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6 },
+    cartBarCountText: { color: '#5A18E6', fontWeight: 'bold' },
+    cartBarText: { flex: 1, color: '#FFF', fontWeight: 'bold', fontSize: 15, marginLeft: 12 },
+    cartBarTotal: { color: '#FFF', fontWeight: 'bold', fontSize: 15 }
 });

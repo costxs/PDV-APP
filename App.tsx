@@ -6,9 +6,14 @@ import { CloseTableModal } from './components/CloseTableModal';
 import { ProductSelectorModal } from './components/ProductSelectorModal';
 import { QuantityModal } from './components/QuantityModal';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
+import './alertWeb';
 import { api, errorMessage, setSessionToken, setUnauthorizedHandler, subscribeEvents } from './api';
 
 const SESSION_KEY = '@savora_session';
+
+type CartProduct = { id: number; name: string; price: number | string };
+type CartItem = { key: string; product: CartProduct; quantity: number; observation: string };
+type Carts = Record<number, CartItem[]>;
 
 export default function App() {
   const [isLoggedIn, setIsLoggedIn] = useState(false);
@@ -39,6 +44,12 @@ export default function App() {
   const [isChangePasswordModalVisible, setIsChangePasswordModalVisible] = useState(false);
   const [nowTick, setNowTick] = useState(Date.now());
   const [waiterTipsTotal, setWaiterTipsTotal] = useState(0);
+
+  // Carrinho por mesa: itens escolhidos que ainda não foram lançados.
+  const [carts, setCarts] = useState<Carts>({});
+  const [isSending, setIsSending] = useState(false);
+  const [addFromSelector, setAddFromSelector] = useState(false);
+  const [editingCartKey, setEditingCartKey] = useState<string | null>(null);
 
   // Restaurar sessão salva do usuário ao iniciar o aplicativo
   useEffect(() => {
@@ -255,74 +266,103 @@ export default function App() {
     }
   };
 
-  const openAddModal = (product) => {
+  // ---------------- Carrinho: escolher vários itens e lançar de uma vez
+  const tableKey: number | null = selectedTable ? (selectedTable as { number: number }).number : null;
+  const cart: CartItem[] = tableKey != null ? (carts[tableKey] || []) : [];
+  const cartQuantity = cart.reduce((n, i) => n + i.quantity, 0);
+  const cartTotal = cart.reduce((n, i) => n + (parseFloat(String(i.product.price)) || 0) * i.quantity, 0);
+  const cartCounts = cart.reduce<Record<number, number>>((m, i) => ({ ...m, [i.product.id]: (m[i.product.id] || 0) + i.quantity }), {});
+  const editingCartItem = cart.find(i => i.key === editingCartKey) || null;
+
+  const updateCart = (change: (items: CartItem[]) => CartItem[]) => {
+    if (tableKey == null) return;
+    setCarts(prev => {
+      const next = change(prev[tableKey] || []);
+      const copy = { ...prev };
+      if (next.length) copy[tableKey] = next; else delete copy[tableKey];
+      return copy;
+    });
+  };
+
+  const addToCart = (product: CartProduct, quantity: number, observation = '') => {
+    const note = (observation || '').trim().slice(0, 140);
+    updateCart(items => {
+      const same = items.find(i => i.product.id === product.id && i.observation === note);
+      if (same) return items.map(i => i === same ? { ...i, quantity: Math.min(999, i.quantity + quantity) } : i);
+      const key = `${product.id}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      return [...items, { key, product, quantity, observation: note }];
+    });
+  };
+
+  const changeCartQuantity = (key: string, delta: number) => updateCart(items => items
+    .map(i => i.key === key ? { ...i, quantity: Math.min(999, i.quantity + delta) } : i)
+    .filter(i => i.quantity > 0));
+
+  const clearCart = () => Alert.alert('Limpar itens', 'Remover todos os itens ainda não lançados?', [
+    { text: 'Não', style: 'cancel' },
+    { text: 'Limpar', style: 'destructive', onPress: () => updateCart(() => []) }
+  ]);
+
+  const openAddModal = (product: any, fromSelector = false) => {
+    setEditingCartKey(null);
+    setAddFromSelector(fromSelector);
     setSelectedProductToAdd(product);
     setIsProductSelectorVisible(false);
     setIsQuantityModalVisible(true);
   };
 
-  const handleConfirmAddProduct = async (quantity, observation) => {
+  const editCartItem = (item: CartItem) => {
+    setEditingCartKey(item.key);
+    setAddFromSelector(false);
+    setSelectedProductToAdd(item.product as any);
+    setIsQuantityModalVisible(true);
+  };
+
+  const closeQuantityModal = () => {
+    setIsQuantityModalVisible(false);
+    setEditingCartKey(null);
+    if (addFromSelector) setIsProductSelectorVisible(true);
+  };
+
+  const handleConfirmAddProduct = (quantity: number, observation: string) => {
     if (!selectedTable || !selectedProductToAdd) return;
+    if (editingCartKey) {
+      const note = (observation || '').trim().slice(0, 140);
+      updateCart(items => items.map(i => i.key === editingCartKey ? { ...i, quantity, observation: note } : i));
+    } else {
+      addToCart(selectedProductToAdd, quantity, observation);
+    }
+    setSearchTerm('');
+    setFilteredProducts([]);
+    closeQuantityModal();
+  };
 
+  // Um envio só: uma comanda na cozinha com todos os itens escolhidos.
+  const sendCart = async () => {
+    if (!selectedTable || cart.length === 0 || isSending) return;
+    const table = selectedTable.number;
+    const items = cart;
+    setIsSending(true);
     try {
-      const firstOrderCreatedAt = activeOrder ? (activeOrder.created_at || activeOrder.createdAt) : new Date().toISOString();
-      const totalItem = (parseFloat(selectedProductToAdd.price) || 0) * (quantity || 1);
-
-      // Atualização otimista completa na raiz (activeOrders)
-      const newItem = {
-        id: 'temp-' + Date.now(),
-        quantity: quantity,
-        price: selectedProductToAdd.price,
-        observation: observation || '',
-        product: { name: selectedProductToAdd.name }
-      };
-      
-      setActiveOrders(prev => {
-        const orderExists = prev.find(o => o.tableNum === selectedTable.number);
-        if (orderExists) {
-          return prev.map(o => o.tableNum === selectedTable.number ? { ...o, total: o.total + totalItem, items: [...(o.items || []), newItem] } : o);
-        } else {
-          return [...prev, { 
-            tableNum: selectedTable.number, 
-            total: totalItem, 
-            items: [newItem], 
-            clientName: userData.name || userData.username || `Mesa ${selectedTable.number}`,
-            created_at: firstOrderCreatedAt
-          }];
-        }
-      });
-
-      const res = await api(`/orders`, {
+      const res = await api('/orders', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          orderId: activeOrder && typeof activeOrder.id === 'number' ? activeOrder.id : undefined,
-          tableNum: selectedTable.number,
-          clientName: userData.name || userData.username || `Mesa ${selectedTable.number}`,
-          items: [{
-            id: selectedProductToAdd.id,
-            quantity: quantity,
-            observation: (observation || '').slice(0, 140)
-          }]
+          // Sem orderId: o servidor usa o pedido aberto da mesa (ou cria um).
+          tableNum: table,
+          clientName: userData.name || userData.username || `Mesa ${table}`,
+          items: items.map(i => ({ id: i.product.id, quantity: i.quantity, observation: i.observation }))
         })
       });
-
-      if (!res.ok) {
-        throw new Error(await errorMessage(res, 'Falha ao adicionar item'));
-      }
-      // O backend já volta a cozinha para PENDING e cria a comanda de impressão.
-
-      setIsQuantityModalVisible(false);
-      setSearchTerm('');
-      setFilteredProducts([]);
-      // A resposta só chega depois de gravado: dá para buscar já.
-      fetchOrders();
-
-      Alert.alert('Sucesso', 'Item adicionado');
+      if (!res.ok) throw new Error(await errorMessage(res, 'Não foi possível lançar os itens.'));
+      setCarts(prev => { const copy = { ...prev }; delete copy[table]; return copy; });
+      await fetchOrders();
+      const n = items.reduce((sum: number, i: CartItem) => sum + i.quantity, 0);
+      Alert.alert('Pedido enviado', `${n} ${n === 1 ? 'item lançado' : 'itens lançados'} na mesa ${table}.`);
     } catch (err) {
       console.error(err);
-      fetchOrders(); // desfaz a atualização otimista
-      Alert.alert('Erro', err instanceof Error ? err.message : 'Falha ao adicionar item');
+      Alert.alert('Erro', err instanceof Error ? err.message : 'Não foi possível lançar os itens.');
+    } finally {
+      setIsSending(false);
     }
   };
 
@@ -372,6 +412,10 @@ export default function App() {
 
   const handleRequestBill = async () => {
     if (!activeOrder) return;
+    if (cart.length > 0) {
+      Alert.alert('Itens não lançados', 'Lance ou limpe os itens escolhidos antes de fechar a mesa.');
+      return;
+    }
     try {
       const res = await api('/print-requests', {
         method: 'POST',
@@ -549,7 +593,8 @@ export default function App() {
   const getTableStatus = (table) => {
     const order = activeOrders.find(o => o.tableNum === table.number);
     if (!order) return 'livre';
-    if (order.kitchenStatus === 'ready') return 'aguardando';
+    // A cozinha marca READY quando o prato está pronto para servir.
+    if (String(order.kitchenStatus || '').toUpperCase() === 'READY') return 'aguardando';
     return 'ocupada';
   };
 
@@ -589,27 +634,66 @@ export default function App() {
           <View style={styles.searchResultsContainer}>
             <FlatList
               data={filteredProducts}
-              keyExtractor={item => item.id}
+              keyExtractor={item => String(item.id)}
+              keyboardShouldPersistTaps="handled"
               renderItem={({ item }) => (
                 <TouchableOpacity style={styles.searchResultItem} onPress={() => openAddModal(item)}>
                   <Text style={styles.searchResultName}>{item.name}</Text>
-                  <Text style={styles.searchResultPrice}>R$ {parseFloat(item.price).toFixed(2)}</Text>
+                  <Text style={styles.searchResultPrice}>R$ {parseFloat(item.price).toFixed(2).replace(".", ",")}</Text>
                 </TouchableOpacity>
               )}
             />
           </View>
         )}
 
-        <Text style={styles.detailsListTitle}>Itens</Text>
+        {cart.length > 0 && (
+          <View style={styles.cartBox}>
+            <View style={styles.cartHeader}>
+              <Text style={styles.cartTitle}>A lançar ({cartQuantity})</Text>
+              <TouchableOpacity onPress={clearCart} hitSlop={8}><Text style={styles.cartClear}>Limpar</Text></TouchableOpacity>
+            </View>
+            <ScrollView style={{ maxHeight: 200 }} keyboardShouldPersistTaps="handled">
+              {cart.map(item => (
+                <View key={item.key} style={styles.cartRow}>
+                  <TouchableOpacity style={{ flex: 1 }} onPress={() => editCartItem(item)}>
+                    <Text style={styles.detailsItemName}>{item.product.name}</Text>
+                    <Text style={item.observation ? styles.cartObs : styles.cartObsEmpty}>
+                      {item.observation ? `Obs: ${item.observation}` : '+ observação'}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => changeCartQuantity(item.key, -1)} style={styles.cartQtyBtn} hitSlop={6}>
+                    <Ionicons name={item.quantity === 1 ? 'trash-outline' : 'remove'} size={18} color="#630ed4" />
+                  </TouchableOpacity>
+                  <Text style={styles.cartQty}>{item.quantity}</Text>
+                  <TouchableOpacity onPress={() => changeCartQuantity(item.key, 1)} style={styles.cartQtyBtn} hitSlop={6}>
+                    <Ionicons name="add" size={18} color="#630ed4" />
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </ScrollView>
+            <TouchableOpacity style={[styles.cartSendBtn, isSending && { opacity: 0.6 }]} onPress={sendCart} disabled={isSending} activeOpacity={0.85}>
+              {isSending
+                ? <ActivityIndicator color="#ffffff" />
+                : <Text style={styles.cartSendText}>LANÇAR NA MESA • R$ {cartTotal.toFixed(2).replace('.', ',')}</Text>}
+            </TouchableOpacity>
+          </View>
+        )}
+
+        <Text style={styles.detailsListTitle}>Itens na mesa</Text>
         <ScrollView style={styles.detailsList}>
+          {orderItems.length === 0 && (
+            <Text style={{ color: '#888', textAlign: 'center', marginTop: 16 }}>
+              {cart.length > 0 ? 'Toque em LANÇAR NA MESA para enviar à cozinha.' : 'Nenhum item lançado. Toque em NOVO PEDIDO.'}
+            </Text>
+          )}
           {orderItems.map((item) => (
-            <View key={item.id} style={styles.detailsListItem}>
+            <View key={String(item.id)} style={styles.detailsListItem}>
               <View style={{ flex: 2 }}>
                 <Text style={styles.detailsItemName}>{item.product?.name || item.Product?.name || 'Item'}</Text>
-                {item.observation ? <Text style={{fontSize: 12, color: '#888', marginTop: 2}}>{item.observation}</Text> : null}
+                {item.observation ? <Text style={{fontSize: 12, color: '#888', marginTop: 2}}>Obs: {item.observation}</Text> : null}
               </View>
               <Text style={styles.detailsItemQty}>x{item.quantity}</Text>
-              <Text style={styles.detailsItemPrice}>R$ {(item.price * item.quantity).toFixed(2)}</Text>
+              <Text style={styles.detailsItemPrice}>R$ {(item.price * item.quantity).toFixed(2).replace(".", ",")}</Text>
               <TouchableOpacity onPress={() => handleDeleteItem(item.id)} style={{ marginLeft: 12 }}>
                 <Ionicons name="trash-outline" size={20} color="#ba1a1a" />
               </TouchableOpacity>
@@ -647,8 +731,26 @@ export default function App() {
           </View>
         </View>
 
-        <QuantityModal isVisible={isQuantityModalVisible} product={selectedProductToAdd} onConfirm={handleConfirmAddProduct} onCancel={() => setIsQuantityModalVisible(false)} />
-        <ProductSelectorModal isVisible={isProductSelectorVisible} onClose={() => setIsProductSelectorVisible(false)} onSelectProduct={openAddModal} products={products} />
+        <QuantityModal
+          isVisible={isQuantityModalVisible}
+          product={selectedProductToAdd}
+          onConfirm={handleConfirmAddProduct}
+          onCancel={closeQuantityModal}
+          initialQuantity={editingCartItem ? editingCartItem.quantity : 1}
+          initialObservation={editingCartItem ? editingCartItem.observation : ''}
+          confirmLabel={editingCartItem ? 'SALVAR' : 'ADICIONAR AOS ITENS'}
+        />
+        <ProductSelectorModal
+          isVisible={isProductSelectorVisible}
+          onClose={() => setIsProductSelectorVisible(false)}
+          onSelectProduct={(product) => openAddModal(product, true)}
+          onQuickAdd={(product) => addToCart(product, 1)}
+          onReviewCart={() => setIsProductSelectorVisible(false)}
+          products={products}
+          cartCounts={cartCounts}
+          cartTotal={cartTotal}
+          resetKey={tableKey}
+        />
         {isCloseModalVisible && (
           <View style={[StyleSheet.absoluteFill, { zIndex: 9999, backgroundColor: 'rgba(0,0,0,0.5)' }]}>
             <CloseTableModal visible={isCloseModalVisible} onClose={() => setIsCloseModalVisible(false)} order={activeOrder} orderItems={orderItems} tableNum={selectedTable.number} onConfirm={handleConfirmClose} onPartialPayment={handlePartialPayment} />
@@ -702,7 +804,6 @@ export default function App() {
         console.error('Erro ao salvar sessão local:', e);
       }
 
-      Alert.alert('Sucesso', `Bem-vindo!`);
 
     } catch (error) {
       console.error(error);
@@ -712,6 +813,7 @@ export default function App() {
 
   const handleLogout = async () => {
     setSessionToken(null);
+    setCarts({});
     try {
       await AsyncStorage.removeItem(SESSION_KEY);
     } catch (err) {
@@ -904,6 +1006,11 @@ export default function App() {
                   >
                     {item.number < 10 ? `0${item.number}` : item.number}
                   </Text>
+                  {(carts[item.number]?.length ?? 0) > 0 && (
+                    <View style={styles.tableCartDot}>
+                      <Ionicons name="cart" size={11} color="#ffffff" />
+                    </View>
+                  )}
 
                   {!isFree ? (
                     <View style={styles.tableBusyInfo}>
@@ -916,7 +1023,7 @@ export default function App() {
                       <View style={styles.timeBadgeContainer}>
                         <Ionicons name="time-outline" size={11} color="#4a4455" style={{ marginRight: 3 }} />
                         <Text style={styles.timeText}>
-                          {isAguardando ? 'FECHANDO' : formattedWait}
+                          {isAguardando ? 'PRONTO' : formattedWait}
                         </Text>
                       </View>
                     </View>
@@ -1184,6 +1291,18 @@ const styles = StyleSheet.create({
   legendText: { color: '#4a4455', fontSize: 13, fontWeight: '500' },
   gridContent: { paddingHorizontal: 10, paddingBottom: 110 },
   tableCard: { flex: 1, margin: 5, aspectRatio: 1, backgroundColor: '#ffffff', borderRadius: 16, padding: 8, justifyContent: 'center', alignItems: 'center', shadowColor: '#131b2e', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.05, shadowRadius: 6, elevation: 2 },
+  tableCartDot: { position: 'absolute', top: 6, right: 6, backgroundColor: '#630ed4', borderRadius: 10, width: 20, height: 20, alignItems: 'center', justifyContent: 'center' },
+  cartBox: { marginHorizontal: 16, marginTop: 8, padding: 12, borderRadius: 14, backgroundColor: '#f3edff', borderWidth: 1, borderColor: '#d9c8ff' },
+  cartHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 },
+  cartTitle: { fontSize: 15, fontWeight: '700', color: '#3b0a8c' },
+  cartClear: { color: '#ba1a1a', fontWeight: '600' },
+  cartRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: '#e6dbff' },
+  cartObs: { fontSize: 12, color: '#5b4a7a', marginTop: 2 },
+  cartObsEmpty: { fontSize: 12, color: '#8b6fd1', marginTop: 2, fontWeight: '600' },
+  cartQtyBtn: { width: 32, height: 32, borderRadius: 16, backgroundColor: '#ffffff', borderWidth: 1, borderColor: '#d9c8ff', alignItems: 'center', justifyContent: 'center' },
+  cartQty: { width: 34, textAlign: 'center', fontSize: 16, fontWeight: '700', color: '#1b1b1f' },
+  cartSendBtn: { marginTop: 10, backgroundColor: '#630ed4', borderRadius: 12, paddingVertical: 14, alignItems: 'center' },
+  cartSendText: { color: '#ffffff', fontWeight: '800', fontSize: 15 },
   tableCardFree: { borderWidth: 1, borderColor: '#ccc3d8' },
   tableCardOcupada: { borderWidth: 1, borderColor: '#ccc3d8', borderTopWidth: 4, borderTopColor: '#630ed4' },
   tableCardAguardando: { borderWidth: 1, borderColor: '#ccc3d8', borderTopWidth: 4, borderTopColor: '#ffb784' },
