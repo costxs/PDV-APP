@@ -214,7 +214,7 @@ export default function App() {
     if (!userData?.restaurantId) return;
     try {
       const res = await api(`/orders/open?t=${Date.now()}`, {
-        headers: { 'Cache-Control': 'no-cache' }
+        cache: 'no-store' // cabeçalhos extras quebram o CORS do servidor
       });
       if (res.ok) {
         const data = await res.json();
